@@ -1,0 +1,54 @@
+name: deploy
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 -m unittest discover -s tests -v
+      - uses: hashicorp/setup-terraform@v4
+      - run: terraform -chdir=terraform init -backend=false && terraform -chdir=terraform validate
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: deploy
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_VAR_region: ${{ vars.AWS_REGION }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - name: Provision
+        working-directory: terraform
+        run: |
+          terraform init -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" -backend-config="region=${{ vars.AWS_REGION }}"
+          terraform apply -auto-approve -input=false
+      - name: Publish site
+        working-directory: terraform
+        run: |
+          aws s3 sync ../site "s3://$(terraform output -raw site_bucket)" --delete --cache-control max-age=300
+          aws cloudfront create-invalidation --distribution-id "$(terraform output -raw distribution_id)" --paths "/*"
+      - name: Smoke test
+        working-directory: terraform
+        run: |
+          URL=$(terraform output -raw site_url)
+          curl --fail --retry 5 --retry-all-errors "$URL/"
+          curl --fail --retry 5 --retry-all-errors "$URL/api/visits"
+          echo "Live at $URL" >> "$GITHUB_STEP_SUMMARY"
